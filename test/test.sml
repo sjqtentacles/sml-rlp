@@ -263,6 +263,70 @@ struct
           (decodeOpt (encode nested) = SOME nested)
       end;
 
+      (* ---- Bounds, canonical form, huge lengths ---- *)
+      Harness.section "Malformed and non-canonical input";
+
+      let
+        fun bytes ns = String.implode (List.map Char.chr ns)
+        (* Rejection must be the documented Fail, not Overflow or Subscript. *)
+        fun rejects name ns =
+          Harness.check name
+            ((ignore (decode (bytes ns)); false)
+             handle Fail _ => true | _ => false)
+        fun accepts name (ns, v) =
+          Harness.check name
+            ((decode (bytes ns) = v andalso encode v = bytes ns)
+             handle _ => false)
+        fun rejectsInt name ns =
+          Harness.check name
+            ((ignore (decodeBigInt (bytes ns)); false)
+             handle Fail _ => true | _ => false)
+        fun fill n = List.tabulate (n, fn _ => 97)
+        fun str n = String.implode (List.tabulate (n, fn _ => #"a"))
+      in
+        (* An item may not run past the end of the list that holds it. *)
+        rejects "item overruns nested list" [0xc4, 0xc1, 0x82, 0x61, 0x62];
+        rejects "nested list overruns outer list" [0xc1, 0xc1, 0x61];
+        rejects "item overruns outer list, bytes present" [0xc1, 0x82, 0x61, 0x62];
+        accepts "item ends exactly at list end"
+          ([0xc4, 0xc3, 0x82, 0x61, 0x62], List [List [Bytes "ab"]]);
+        rejects "list payload longer than the input" [0xc2, 0x61];
+
+        (* Each value has exactly one encoding. *)
+        rejects "0x81 prefix on a byte below 0x80" [0x81, 0x05];
+        rejects "0x81 prefix on 0x7f" [0x81, 0x7f];
+        accepts "0x81 prefix on 0x80" ([0x81, 0x80], Bytes byte80);
+        rejects "long string form, 1 byte" [0xb8, 0x01, 0x61];
+        rejects "long string form, 55 bytes" ([0xb8, 55] @ fill 55);
+        accepts "long string form, 56 bytes" ([0xb8, 56] @ fill 56, Bytes (str 56));
+        rejects "long list form, empty" [0xf8, 0x00];
+        rejects "long list form, 55 bytes" ([0xf8, 55] @ fill 55);
+        accepts "long list form, 56 bytes"
+          ([0xf8, 56] @ fill 56, List (List.tabulate (56, fn _ => Bytes "a")));
+        rejects "list length is a zero in two bytes" [0xf9, 0x00, 0x00];
+        rejects "string length with a leading zero" ([0xb9, 0x00, 56] @ fill 56);
+        rejects "list length with a leading zero" ([0xf9, 0x00, 56] @ fill 56);
+        accepts "two-byte string length" ([0xb9, 0x01, 0x00] @ fill 256, Bytes (str 256));
+
+        (* Lengths at and beyond the range of a 32-bit int. *)
+        rejects "string length 2^31-1" [0xbb, 0x7f, 0xff, 0xff, 0xff];
+        rejects "string length 2^32-1" [0xbb, 0xff, 0xff, 0xff, 0xff];
+        rejects "list length 2^31-1" [0xfb, 0x7f, 0xff, 0xff, 0xff];
+        rejects "string length 2^64-1" (0xbf :: List.tabulate (8, fn _ => 0xff));
+        rejects "list length 2^64-1" (0xff :: List.tabulate (8, fn _ => 0xff));
+
+        (* Integers have no leading zero bytes; zero is the empty string. *)
+        rejectsInt "decodeBigInt leading zero" [0x82, 0x00, 0x01];
+        rejectsInt "decodeBigInt single zero byte" [0x00];
+        Harness.check "decodeBigInt inner zero byte is fine"
+          (decodeBigInt (bytes [0x82, 0x01, 0x00]) = IntInf.fromInt 256);
+
+        (* Exponential time (it would never finish) if bytes past the end of a
+           nested list were read again by the enclosing one. *)
+        rejects "chain of 150 overrunning lists"
+          (List.concat (List.tabulate (75, fn _ => [0xc3, 0xc1])) @ [0,0,0,0,0,0])
+      end;
+
       (* ---- Section 8: sml-check properties ---- *)
       Harness.section "sml-check properties";
 

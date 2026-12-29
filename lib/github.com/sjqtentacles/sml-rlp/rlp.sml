@@ -91,18 +91,39 @@ struct
   (* Decode                                                               *)
   (* ------------------------------------------------------------------ *)
 
+  (* Every reader below takes [limit], the offset just past the enclosing item
+     (the end of the input, or of the enclosing list's payload), and never reads
+     beyond it. Lengths are compared with [limit - pos] rather than added to
+     [pos], so a huge declared length cannot overflow a 32-bit int. *)
+
+  fun truncated () = raise Fail "RLP decode: unexpected end of input"
+  fun nonCanonical () = raise Fail "RLP decode: non-canonical encoding"
+
   (* Read n bytes starting at position pos from string s. *)
-  fun substr (s : string) (pos : int) (n : int) : string =
-    if pos + n > String.size s
-    then raise Fail "RLP decode: unexpected end of input"
+  fun substr (s : string) (limit : int) (pos : int) (n : int) : string =
+    if n > limit - pos
+    then truncated ()
     else String.substring (s, pos, n)
 
-  (* Returns (value, next_position) *)
-  fun decodeAt (s : string) (pos : int) : value * int =
+  (* Read the lenLen-byte length field at pos of a long string or list. The
+     canonical encoding has no leading zero byte, and uses the long form only
+     for payloads of more than 55 bytes. *)
+  fun longLength (s : string) (limit : int) (pos : int) (lenLen : int) : int =
     let
-      val _ = if pos >= String.size s
-              then raise Fail "RLP decode: unexpected end of input"
-              else ()
+      val lenBytes = substr s limit pos lenLen
+      val len      = bytesToBigInt lenBytes
+    in
+      if String.sub (lenBytes, 0) = Char.chr 0 orelse len <= IntInf.fromInt 55
+      then nonCanonical ()
+      else if len > IntInf.fromInt (limit - pos - lenLen)
+      then truncated ()
+      else IntInf.toInt len
+    end
+
+  (* Returns (value, next_position) *)
+  fun decodeAt (s : string) (limit : int) (pos : int) : value * int =
+    let
+      val _ = if pos >= limit then truncated () else ()
       val firstByte = Char.ord (String.sub (s, pos))
     in
       if firstByte <= 0x7f then
@@ -112,70 +133,65 @@ struct
         (* Short string: length = firstByte - 0x80 *)
         let
           val len  = firstByte - 0x80
-          val data = substr s (pos + 1) len
+          val data = substr s limit (pos + 1) len
         in
-          (Bytes data, pos + 1 + len)
+          (* A lone byte below 0x80 is its own encoding. *)
+          if len = 1 andalso Char.ord (String.sub (data, 0)) <= 0x7f
+          then nonCanonical ()
+          else (Bytes data, pos + 1 + len)
         end
       else if firstByte <= 0xbf then
         (* Long string: length-of-length = firstByte - 0xb7 *)
         let
-          val lenLen  = firstByte - 0xb7
-          val lenBytes = substr s (pos + 1) lenLen
-          val len     = IntInf.toInt (bytesToBigInt lenBytes)
-          val data    = substr s (pos + 1 + lenLen) len
+          val lenLen = firstByte - 0xb7
+          val len    = longLength s limit (pos + 1) lenLen
+          val data   = substr s limit (pos + 1 + lenLen) len
         in
           (Bytes data, pos + 1 + lenLen + len)
         end
       else if firstByte <= 0xf7 then
         (* Short list: payload length = firstByte - 0xc0 *)
-        let
-          val payLen = firstByte - 0xc0
-          val endPos = pos + 1 + payLen
-          fun readItems cur acc =
-            if cur >= endPos then List.rev acc
-            else
-              let
-                val (item, next) = decodeAt s cur
-              in
-                readItems next (item :: acc)
-              end
-          val items = readItems (pos + 1) []
-        in
-          (List items, endPos)
-        end
+        decodeItems s limit (pos + 1) (firstByte - 0xc0)
       else
         (* Long list: length-of-length = firstByte - 0xf7 *)
         let
-          val lenLen   = firstByte - 0xf7
-          val lenBytes  = substr s (pos + 1) lenLen
-          val payLen   = IntInf.toInt (bytesToBigInt lenBytes)
-          val startPos = pos + 1 + lenLen
-          val endPos   = startPos + payLen
-          fun readItems cur acc =
-            if cur >= endPos then List.rev acc
-            else
-              let
-                val (item, next) = decodeAt s cur
-              in
-                readItems next (item :: acc)
-              end
-          val items = readItems startPos []
+          val lenLen = firstByte - 0xf7
+          val payLen = longLength s limit (pos + 1) lenLen
         in
-          (List items, endPos)
+          decodeItems s limit (pos + 1 + lenLen) payLen
         end
     end
 
+  (* The items of a list whose payload is the payLen bytes at startPos. *)
+  and decodeItems (s : string) (limit : int) (startPos : int) (payLen : int)
+        : value * int =
+    if payLen > limit - startPos
+    then truncated ()
+    else
+      let
+        val endPos = startPos + payLen
+        fun readItems cur acc =
+          if cur >= endPos then List.rev acc
+          else
+            let
+              val (item, next) = decodeAt s endPos cur
+            in
+              readItems next (item :: acc)
+            end
+      in
+        (List (readItems startPos []), endPos)
+      end
+
   fun decode (s : string) : value =
     let
-      val (v, consumed) = decodeAt s 0
+      val (v, consumed) = decodeAt s (String.size s) 0
     in
       if consumed <> String.size s
       then raise Fail "RLP decode: trailing bytes"
       else v
     end
 
-  (* Total wrapper: any malformed input (the Fail raised by decode/substr, or a
-     Subscript/Overflow from an out-of-range length prefix) becomes NONE. *)
+  (* Total wrapper: any malformed input (a Fail raised by decode) becomes NONE. *)
   fun decodeOpt (s : string) : value option =
     SOME (decode s) handle _ => NONE
 
@@ -190,7 +206,10 @@ struct
 
   fun decodeBigInt (s : string) : IntInf.int =
     case decode s of
-      Bytes b => bytesToBigInt b
+      Bytes b =>
+        if String.size b > 0 andalso String.sub (b, 0) = Char.chr 0
+        then raise Fail "RLP decodeBigInt: leading zero byte"
+        else bytesToBigInt b
     | List _  => raise Fail "RLP decodeBigInt: expected bytes, got list"
 
 end
